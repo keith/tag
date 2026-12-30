@@ -236,3 +236,72 @@ alias -g d1="."
 EOF
 
 diff -Nur "$expected" "$tmpfile"
+
+if command -v rg >/dev/null; then
+  strip_colors() {
+    sed $'s/\x1b\\[[0-9;]*m//g'
+  }
+
+  rg_tmp=$(mktemp -d)
+  (
+    cd "$rg_tmp"
+    mkdir sub
+    printf 'one\nneedle\nthree\nfour\nfive\nsix\nneedle\n' > 2024-notes.md
+    printf 'needle\n' > sub/b.txt
+
+    SKIP_PIPE_FILTERING=true SHELL=zsh "$repo_root/build/tag" --alias-file "$tmpfile" rg -l needle --sort path | strip_colors > list_output
+    cp /tmp/tag_qf list_qf
+    SKIP_PIPE_FILTERING=true SHELL=zsh "$repo_root/build/tag" --alias-file single_aliases rg -l needle sub/b.txt | strip_colors > single_output
+  )
+
+  cat <<'EOF2' > "$expected"
+alias eall="eval '$EDITOR -q \"/tmp/tag_qf\"'"
+alias e1="eval '$EDITOR \"2024-notes.md\"'"
+alias -g f1="./2024-notes.md"
+alias -g d1="."
+alias e2="eval '$EDITOR \"sub/b.txt\"'"
+alias -g f2="./sub/b.txt"
+alias -g d2="sub"
+EOF2
+  diff -Nur "$expected" "$tmpfile"
+  diff -Nur <(printf '[1] 2024-notes.md\n[2] sub/b.txt\n') "$rg_tmp/list_output"
+  diff -Nur <(printf '2024-notes.md:1:1:\nsub/b.txt:1:1:\n') "$rg_tmp/list_qf"
+
+  diff -Nur <(printf '[1] sub/b.txt\n') "$rg_tmp/single_output"
+  if ! grep -Fq 'alias e1="eval '\''$EDITOR \"sub/b.txt\"'\''"' "$rg_tmp/single_aliases"; then
+    echo "error: single-file rg -l output did not create a sub/b.txt alias" >&2
+    exit 1
+  fi
+
+  (
+    cd "$rg_tmp"
+    SKIP_PIPE_FILTERING=true SHELL=bash "$repo_root/build/tag" --alias-file "$tmpfile" rg -C 1 needle --sort path | strip_colors > context_output
+    cp /tmp/tag_qf context_qf
+  )
+
+  cat <<'EOF2' > "$expected"
+alias eall="eval '$EDITOR -q \"/tmp/tag_qf\"'"
+alias e1="eval '$EDITOR \"2024-notes.md\" \"+call cursor(1, 1)\"'"
+alias e2="eval '$EDITOR \"2024-notes.md\" \"+call cursor(2, 1)\"'"
+alias e3="eval '$EDITOR \"2024-notes.md\" \"+call cursor(3, 1)\"'"
+alias e4="eval '$EDITOR \"2024-notes.md\" \"+call cursor(6, 1)\"'"
+alias e5="eval '$EDITOR \"2024-notes.md\" \"+call cursor(7, 1)\"'"
+alias e6="eval '$EDITOR \"sub/b.txt\" \"+call cursor(1, 1)\"'"
+EOF2
+  diff -Nur "$expected" "$tmpfile"
+
+  cat <<'EOF2' > "$expected"
+2024-notes.md
+[1] 1-one
+[2] 2:1:needle
+[3] 3-three
+--
+[4] 6-six
+[5] 7:1:needle
+
+sub/b.txt
+[6] 1:1:needle
+EOF2
+  diff -Nur "$expected" "$rg_tmp/context_output"
+  diff -Nur <(printf '2024-notes.md:2:1:needle\n2024-notes.md:7:1:needle\nsub/b.txt:1:1:needle\n') "$rg_tmp/context_qf"
+fi

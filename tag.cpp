@@ -17,6 +17,13 @@ static const std::regex FILE_REGEX("^(?:(?:\x1b\\[[^m]*m)+)?([^\x1b]+)");
 static const std::regex
     LINE_NUMBER_MATCH("^(?:(?:\x1b\\[[^m]*m)+)?(\\d+)(?:(?:\x1b\\[0?m(?:\x1b\\["
                       "K)?)+)?:(?:\x1b\\[0?m)?(\\d+)(?:\x1b\\[0?m)?:(.*)");
+// Context lines are "12-text" where matches are "12:34:text". The colors are
+// required, without them this would also match a path like 2024-notes.md
+static const std::regex CONTEXT_LINE_MATCH(
+    "^(?:\x1b\\[[^m]*m)+(\\d+)(?:\x1b\\[0?m(?:\x1b\\[K)?)+-");
+// A line that is nothing but a colored path
+static const std::regex
+    PATH_LINE_REGEX("^(?:\x1b\\[[^m]*m)+([^\x1b]+)(?:\x1b\\[[^m]*[mK])*\\s*$");
 const std::regex ANSI_REGEX("\x1b\\[[0-9;]*[mG]");
 
 class Command {
@@ -300,6 +307,10 @@ static void printAliasedLine(int index, std::string line) {
          line;
 }
 
+[[nodiscard]] static bool isBlank(const std::string &line) {
+  return line.find_first_not_of(" \t\r\n") == std::string::npos;
+}
+
 [[nodiscard]] static int
 runAndWriteFile(const Command cmd, std::string outputFile, std::string args) {
   std::string currentFile;
@@ -310,8 +321,50 @@ runAndWriteFile(const Command cmd, std::string outputFile, std::string args) {
   os << aliasForCommand("all", vimEditCommand(QF_FILE, std::nullopt, "-q "))
      << std::endl;
 
-  return cmd.run(args, [&](const std::string &line) {
+  let addAlias = [&](const std::string &path,
+                     std::optional<std::pair<int, int>> location,
+                     const std::string &line) {
+    os << aliasForCommand(aliasIndex, vimEditCommand(path, location))
+       << std::endl;
+    if (isZSH()) {
+      writeGlobalAliases(os, aliasIndex, path);
+    }
+
+    printAliasedLine(aliasIndex, line);
+    ++aliasIndex;
+  };
+
+  let addFileAlias = [&](const std::string &path, const std::string &line) {
+    qfOS << formatQFLine(path, 1, 1, "") << std::endl;
+    addAlias(path, std::nullopt, line);
+  };
+
+  // Search tools print a path the same way whether it's the heading above a
+  // file's results, or the result itself when they only list files (-l). Only
+  // the next line tells those apart (a list continues with another path, or
+  // ends), so the first line of output is held back until the second arrives.
+  enum class Output { Unknown, Results, FileList };
+  Output output = Output::Unknown;
+  std::optional<std::string> heldLine;
+  // Headings are only printed first or after a blank line. Without relying on
+  // that, anything unrecognized below a heading, like the -- between groups
+  // of context lines, would be mistaken for the next file.
+  bool atBlockStart = true;
+
+  let handleSearchLine = [&](const std::string &line) {
     std::smatch match;
+    if (output == Output::FileList) {
+      if (std::regex_search(line, match, PATH_LINE_REGEX)) {
+        std::string path = match.str(1);
+        rstrip(path);
+        addFileAlias(path, line);
+      } else {
+        std::cout << line;
+      }
+      return;
+    }
+
+    let wasBlockStart = std::exchange(atBlockStart, isBlank(line));
     if (std::regex_search(line, match, LINE_NUMBER_MATCH)) {
       // TODO: https://github.com/keith/tag/issues/24
       if (!currentFile.size()) {
@@ -323,34 +376,52 @@ runAndWriteFile(const Command cmd, std::string outputFile, std::string args) {
       let col = std::stoi(match.str(2));
       let leftover = stripAnsi(match.str(3));
 
-      let editCmd = vimEditCommand(currentFile, std::make_pair(lnum, col));
-      os << aliasForCommand(aliasIndex, editCmd) << std::endl;
-      if (isZSH()) {
-        writeGlobalAliases(os, aliasIndex, currentFile);
+      qfOS << formatQFLine(currentFile, lnum, col, leftover) << std::endl;
+      addAlias(currentFile, std::make_pair(lnum, col), line);
+    } else if (std::regex_search(line, match, CONTEXT_LINE_MATCH)) {
+      if (!currentFile.size()) {
+        std::cout << line;
+        return;
       }
 
-      qfOS << formatQFLine(currentFile, lnum, col, leftover) << std::endl;
+      // Context lines aren't matches, so they stay out of the quickfix list
+      let lnum = std::stoi(match.str(1));
+      addAlias(currentFile, std::make_pair(lnum, 1), line);
+    } else {
+      if (wasBlockStart && !isBlank(line) &&
+          std::regex_search(line, match, FILE_REGEX)) {
+        currentFile = match.str(1);
+        rstrip(currentFile);
+      }
 
-      printAliasedLine(aliasIndex, line);
-      ++aliasIndex;
+      std::cout << line;
+    }
+  };
+
+  let status = cmd.run(args, [&](const std::string &line) {
+    std::smatch match;
+    if (!cmd.includeFiles()) {
+      if (output == Output::Unknown) {
+        let isPath = std::regex_search(line, PATH_LINE_REGEX);
+        if (!heldLine && isPath) {
+          heldLine = line;
+          return;
+        }
+
+        let isList = heldLine && (isPath || isBlank(line));
+        output = isList ? Output::FileList : Output::Results;
+        if (heldLine)
+          handleSearchLine(*std::exchange(heldLine, std::nullopt));
+      }
+
+      handleSearchLine(line);
     } else if (cmd.cmd_id() == "git-status") {
       if (line.starts_with("##")) {
         std::cout << line;
         return;
       }
 
-      std::string path = parseGitStatusPath(stripAnsi(line).substr(3));
-
-      qfOS << formatQFLine(path, 1, 1, "") << std::endl;
-      printAliasedLine(aliasIndex, line);
-
-      let editCmd = vimEditCommand(path, std::nullopt);
-      os << aliasForCommand(aliasIndex, editCmd) << std::endl;
-      if (isZSH()) {
-        writeGlobalAliases(os, aliasIndex, path);
-      }
-
-      ++aliasIndex;
+      addFileAlias(parseGitStatusPath(stripAnsi(line).substr(3)), line);
     } else if (cmd.cmd_id() == "ls") {
       if (aliasIndex == 1 && line.starts_with("total")) {
         // ls -l shows a total first
@@ -364,34 +435,11 @@ runAndWriteFile(const Command cmd, std::string outputFile, std::string args) {
       stripLsClassifier(file);
 
       file = file.substr(file.find_last_of(' ') + 1);
-
-      qfOS << formatQFLine(file, 1, 1, "") << std::endl;
-      printAliasedLine(aliasIndex, line);
-
-      let editCmd = vimEditCommand(file, std::nullopt);
-      os << aliasForCommand(aliasIndex, editCmd) << std::endl;
-      if (isZSH()) {
-        writeGlobalAliases(os, aliasIndex, file);
-      }
-
-      ++aliasIndex;
+      addFileAlias(file, line);
     } else if (std::regex_search(line, match, FILE_REGEX)) {
-      currentFile = match.str(1);
-      rstrip(currentFile);
-      if (cmd.includeFiles()) {
-        qfOS << formatQFLine(currentFile, 1, 1, "") << std::endl;
-        printAliasedLine(aliasIndex, line);
-
-        let editCmd = vimEditCommand(currentFile, std::nullopt);
-        os << aliasForCommand(aliasIndex, editCmd) << std::endl;
-        if (isZSH()) {
-          writeGlobalAliases(os, aliasIndex, currentFile);
-        }
-
-        ++aliasIndex;
-      } else {
-        std::cout << line;
-      }
+      std::string path = match.str(1);
+      rstrip(path);
+      addFileAlias(path, line);
     } else {
       std::cout << line;
     }
@@ -399,6 +447,14 @@ runAndWriteFile(const Command cmd, std::string outputFile, std::string args) {
     // Force write in case of ctrl-c
     os.flush();
   });
+
+  // A single line of output is a path with no results below it
+  if (heldLine) {
+    output = Output::FileList;
+    handleSearchLine(*heldLine);
+  }
+
+  return status;
 }
 
 [[nodiscard]] static int runStdinAndWriteFile(std::string outputFile) {
